@@ -33,8 +33,6 @@ public struct AudioSourceFactory {
                 }
             }
 
-            let audioFile = try AVAudioFile(forReading: url)
-            let inputFormat = audioFile.processingFormat
             let targetFormat = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32,
                 sampleRate: Double(targetSampleRate),
@@ -52,16 +50,14 @@ public struct AudioSourceFactory {
                 try? handle.close()
             }
 
-            logger.debug(
-                "Streaming conversion \(inputFormat.sampleRate)Hz×\(inputFormat.channelCount)ch → \(targetFormat.sampleRate)Hz×\(targetFormat.channelCount)ch"
-            )
+            logger.debug("Streaming conversion → \(targetFormat.sampleRate)Hz×\(targetFormat.channelCount)ch")
 
             // The same conversion resampleAudioFile runs, so transcribe(url)
             // and transcribe(samples) see the same samples (#1112).
             var totalSamples = 0
             do {
                 try AudioConverter(targetFormat: targetFormat, resamplerQuality: resamplerQuality).convertFile(
-                    audioFile
+                    url
                 ) { chunk in
                     try handle.write(contentsOf: Data(buffer: chunk))
                     totalSamples += chunk.count

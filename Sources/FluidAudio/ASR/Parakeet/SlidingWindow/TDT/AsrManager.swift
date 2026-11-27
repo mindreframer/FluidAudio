@@ -437,7 +437,12 @@ public actor AsrManager {
     ) async throws -> ASRResult {
         // Check file size to decide streaming vs memory loading
         if config.streamingEnabled {
-            let audioFile = try AVAudioFile(forReading: url)
+            // AVAudioFile only sizes the file here; decoding goes through
+            // AudioFileDecoder. A file it cannot open (mov, other movie
+            // containers) takes the disk-backed path, which is safe at any length.
+            guard let audioFile = try? AVAudioFile(forReading: url) else {
+                return try await transcribeDiskBacked(url, decoderState: &decoderState, language: language)
+            }
             let inputFormat = audioFile.processingFormat
             let sampleRateRatio = Double(config.sampleRate) / inputFormat.sampleRate
             let estimatedSamples = Int((Double(audioFile.length) * sampleRateRatio).rounded(.up))

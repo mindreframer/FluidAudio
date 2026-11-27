@@ -122,11 +122,8 @@ final public class AudioConverter: Sendable {
     ///   - url: URL of the audio file to read
     /// - Returns: Float array at target sample rate mono
     public func resampleAudioFile(_ url: URL) throws -> [Float] {
-        let audioFile = try AVAudioFile(forReading: url)
-        let ratio = targetFormat.sampleRate / audioFile.processingFormat.sampleRate
         var samples: [Float] = []
-        samples.reserveCapacity(Int((Double(audioFile.length) * ratio).rounded(.up)) + 4096)
-        try convertFile(audioFile) { samples.append(contentsOf: $0) }
+        try convertFile(url) { samples.append(contentsOf: $0) }
         return samples
     }
 
@@ -135,9 +132,12 @@ final public class AudioConverter: Sendable {
     ///
     /// `resampleAudioFile` and `AudioSourceFactory` both read files through
     /// here, so a file gives the same samples whether a host transcribes its
-    /// URL or the samples it read itself (#1112).
-    func convertFile(_ audioFile: AVAudioFile, emit: (UnsafeBufferPointer<Float>) throws -> Void) throws {
-        let inputFormat = audioFile.processingFormat
+    /// URL or the samples it read itself (#1112). The file is decoded by
+    /// `AudioFileDecoder` (AVAssetReader), not `AVAudioFile`, which silently
+    /// truncates some MP4s — see `AudioFileDecoder`.
+    func convertFile(_ url: URL, emit: (UnsafeBufferPointer<Float>) throws -> Void) throws {
+        let decoder = try AudioFileDecoder(url: url)
+        let inputFormat = decoder.format
         // Files always convert to mono Float32 at the target rate, whatever
         // the target format's other fields say.
         guard
@@ -146,47 +146,14 @@ final public class AudioConverter: Sendable {
         else {
             throw AudioConverterError.failedToCreateSourceFormat
         }
-        let chunkFrames = AVAudioFrameCount(max(4096, Int(inputFormat.sampleRate)))
-        guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: chunkFrames) else {
-            throw AudioConverterError.failedToCreateBuffer
-        }
-
-        var readAny = false
-        // Reads the next chunk into inputBuffer; false at the end of the file.
-        let readChunk: () throws -> Bool = {
-            let start = audioFile.framePosition
-            guard start < audioFile.length else { return false }
-            let remaining = AVAudioFrameCount(min(audioFile.length - start, Int64(chunkFrames)))
-            do {
-                try audioFile.read(into: inputBuffer, frameCount: remaining)
-            } catch {
-                // AVAudioFile.length is an ESTIMATE for packetized formats
-                // (MP3/AAC): encoder delay/padding accounting can overshoot the
-                // decodable stream by a few hundred frames, and reading the
-                // phantom tail throws a contract-breaking nilError
-                // (Foundation._GenericObjCError 0) instead of returning an
-                // empty buffer. Everything decodable is already in hand —
-                // treat a failed read of the last chunk as EOF rather than
-                // failing the whole file. A throw on the first read, or before
-                // the last chunk, is a genuinely unreadable file and propagates.
-                guard readAny, audioFile.length - start <= Int64(chunkFrames) else { throw error }
-                self.logger.warning(
-                    "Read failed \(audioFile.length - start) frames before the estimated end; treating it as end of file"
-                )
-                return false
-            }
-            guard inputBuffer.frameLength > 0 else { return false }
-            readAny = true
-            return true
-        }
 
         // Already mono Float32 at the target rate: the chunks are the output.
         if inputFormat.sampleRate == outputFormat.sampleRate && inputFormat.channelCount == 1
             && inputFormat.commonFormat == .pcmFormatFloat32 && !inputFormat.isInterleaved
         {
-            guard let channel = inputBuffer.floatChannelData?[0] else { throw AudioConverterError.failedToCreateBuffer }
-            while try readChunk() {
-                try emit(UnsafeBufferPointer(start: channel, count: Int(inputBuffer.frameLength)))
+            while let chunk = try decoder.next() {
+                guard let channel = chunk.floatChannelData?[0] else { throw AudioConverterError.failedToCreateBuffer }
+                try emit(UnsafeBufferPointer(start: channel, count: Int(chunk.frameLength)))
             }
             return
         }
@@ -195,8 +162,8 @@ final public class AudioConverter: Sendable {
             throw AudioConverterError.failedToCreateConverter
         }
         configure(converter)
-        let ratio = outputFormat.sampleRate / inputFormat.sampleRate
-        let outputCapacity = AVAudioFrameCount((Double(chunkFrames) * ratio).rounded(.up)) + 4096
+        // About one second of output per convert call.
+        let outputCapacity = AVAudioFrameCount(max(4096, outputFormat.sampleRate))
         guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: outputCapacity),
             let outputChannel = outputBuffer.floatChannelData?[0]
         else {
@@ -204,20 +171,19 @@ final public class AudioConverter: Sendable {
         }
 
         // The converter pulls input synchronously inside convert(...); the
-        // reader's state is only touched from there.
+        // decoder is only touched from there.
         let ended = OSAllocatedUnfairLock(initialState: false)
         let readError = OSAllocatedUnfairLock<Error?>(initialState: nil)
-        nonisolated(unsafe) let input = inputBuffer
-        nonisolated(unsafe) let read = readChunk
+        nonisolated(unsafe) let source = decoder
         let inputBlock: AVAudioConverterInputBlock = { _, status in
             if ended.withLock({ $0 }) {
                 status.pointee = .endOfStream
                 return nil
             }
             do {
-                if try read() {
+                if let chunk = try source.next() {
                     status.pointee = .haveData
-                    return input
+                    return chunk
                 }
             } catch {
                 readError.withLock { $0 = error }
